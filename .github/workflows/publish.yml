@@ -34,12 +34,9 @@ jobs:
         shell: bash
         env:
           PACKAGE_DIRS: .
-          REF: ${{ github.ref_name }}
-          COMMIT: ${{ github.sha }}
         run: |
           out="$RUNNER_TEMP/npm-tarballs"
           mkdir "$out"
-          rows=
           for dir in $PACKAGE_DIRS; do
             name=$(jq -r .name "$dir/package.json")
             version=$(jq -r .version "$dir/package.json")
@@ -52,28 +49,9 @@ jobs:
               exit 1
             fi
 
-            case "$version" in
-              *-*) dist_tag=next ;;
-              *) dist_tag=latest ;;
-            esac
-
             # yarn pack, as yarn npm publish did before.
-            tarball=$(echo "${name#@}" | tr / -)-$version.tgz
-            (cd "$dir" && yarn pack --out "$out/$tarball")
-            shasum=$(sha1sum "$out/$tarball" | cut -d ' ' -f 1)
-            echo "$tarball $dist_tag" >> "$out/dist-tags.txt"
-            rows="$rows| \`$name\` | \`$version\` | \`$dist_tag\` | \`$shasum\` |"$'\n'
+            (cd "$dir" && yarn pack --out "$out/%s-%v.tgz")
           done
-
-          {
-            echo "### Packages to stage"
-            echo ""
-            echo "Ref \`$REF\`, commit \`$COMMIT\`."
-            echo ""
-            echo "| Package | Version | Dist-tag | Shasum |"
-            echo "| --- | --- | --- | --- |"
-            printf '%s' "$rows"
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the tarballs
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -82,7 +60,9 @@ jobs:
           path: ${{ runner.temp }}/npm-tarballs
           if-no-files-found: error
 
-  # The same in every repository that stages with this workflow.
+  # The same in every repository that stages with this workflow. It trusts
+  # nothing but the tarballs: build runs the code of the dependencies, so
+  # anything else it hands over could be forged.
   stage:
     needs: build
     runs-on: ubuntu-24.04
@@ -101,45 +81,66 @@ jobs:
           name: npm-tarballs
           path: ${{ runner.temp }}/npm-tarballs
 
-      # A folder or a publishConfig with more than access and registry stops
-      # the job. When npm refuses one tarball, the others are still staged.
-      # Without --tag, npm refuses latest for a version lower than the highest
-      # stable one. --loglevel verbose shows why npm refused the sign-in;
-      # without it a missing or expired npm rule looks like "not logged in".
+      # Reads name and version from every tarball before npm starts; no tarball
+      # or one that READ refuses stops the job. The dist-tag follows from the
+      # version, and this step writes the only table. npm runs in the empty
+      # workspace with absolute paths, so a .npmrc among the tarballs has no
+      # effect. When npm refuses one tarball, the others are still staged and
+      # the job ends red. Without --tag, npm refuses latest for a version lower
+      # than the highest stable one. --loglevel verbose shows why npm refused
+      # the sign-in; without it a missing or expired npm rule looks like "not
+      # logged in".
       - name: Stage
         shell: bash
-        working-directory: ${{ runner.temp }}/npm-tarballs
         env:
-          # Reads the tarball exactly as npm does. npm takes settings such as a
-          # proxy or a tag from publishConfig, so only these two are accepted.
-          CHECK: |
+          REF: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+          # Reads the tarball exactly as npm does. package.json could otherwise
+          # choose the dist-tag (tag) or settings such as a proxy (publishConfig).
+          READ: |
             const { dirname, join } = require("node:path");
             const pacote = require(join(dirname(process.execPath), "../lib/node_modules/npm/node_modules/pacote"));
-            pacote.manifest(process.argv[1], { fullMetadata: true, fullReadJson: true }).then(({ publishConfig = {} }) => {
-              process.exit(Object.keys(publishConfig).every((key) => ["access", "registry"].includes(key)) ? 0 : 1);
+            pacote.manifest(process.argv[1], { fullMetadata: true, fullReadJson: true }).then((manifest) => {
+              const { name, version, publishConfig = {} } = manifest;
+              if (!/^@onekeyfe\/[\w.-]+$/.test(name) || !/^[\w.+-]+$/.test(version)) throw new Error("unexpected name or version");
+              if ("tag" in manifest) throw new Error("package.json must not set tag");
+              if (!Object.keys(publishConfig).every((key) => ["access", "registry"].includes(key))) throw new Error("publishConfig may set only access and registry");
+              console.log(name, version);
             });
         run: |
           npm --version
+          tarballs=("$RUNNER_TEMP"/npm-tarballs/*.tgz)
+          packages=()
+          for tarball in "${tarballs[@]}"; do
+            package=$(node -e "$READ" "$tarball")
+            packages+=("$package")
+          done
+
+          {
+            echo "### Staged on npm"
+            echo ""
+            echo "Ref \`$REF\`, commit \`$COMMIT\`. An npm owner approves each version on npmjs.com (Staged Packages). Name, version, dist-tag and shasum there must equal this table."
+            echo ""
+            echo "| Package | Version | Dist-tag | Shasum | Result |"
+            echo "| --- | --- | --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
           failed=
-          while read -r tarball dist_tag <&3; do
-            if [ ! -f "./$tarball" ] || ! node -e "$CHECK" "./$tarball"; then
-              echo "::error::$tarball is not a plain tarball, or its publishConfig sets more than access and registry."
-              exit 1
-            fi
-            if [ "$dist_tag" = next ]; then
-              set -- --tag next
-            else
-              set --
-            fi
-            if npm stage publish "./$tarball" --access public --registry https://registry.npmjs.org/ --ignore-scripts --loglevel verbose "$@"; then
-              echo "Staged \`$tarball\` with dist-tag \`$dist_tag\`." >> "$GITHUB_STEP_SUMMARY"
-            else
-              echo "Could not stage \`$tarball\`; see the log. If an earlier attempt of this run staged it, nothing is missing." >> "$GITHUB_STEP_SUMMARY"
+          for i in "${!tarballs[@]}"; do
+            tarball=${tarballs[$i]}
+            read -r name version <<< "${packages[$i]}"
+            shasum=$(sha1sum "$tarball" | cut -d ' ' -f 1)
+            case "$version" in
+              *-*) dist_tag=next; set -- --tag next ;;
+              *) dist_tag=latest; set -- ;;
+            esac
+            result=staged
+            if ! npm stage publish "$tarball" --access public --registry https://registry.npmjs.org/ --ignore-scripts --loglevel verbose "$@"; then
+              result="not staged, see the log"
               failed=1
             fi
-          done 3< dist-tags.txt
-          echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "| \`$name\` | \`$version\` | \`$dist_tag\` | \`$shasum\` | $result |" >> "$GITHUB_STEP_SUMMARY"
+          done
           if [ -n "$failed" ]; then
+            printf '\nIf an earlier attempt of this run staged a version, nothing is missing.\n' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
-          echo "An npm owner now approves each version on npmjs.com (Staged Packages)." >> "$GITHUB_STEP_SUMMARY"
