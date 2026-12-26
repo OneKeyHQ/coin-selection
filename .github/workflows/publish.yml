@@ -1,26 +1,145 @@
 name: package-publish
 
+# Builds the package and stages it on npm with Trusted Publishing (no token).
+# npm trusts this file by name and allows it only npm stage publish. The run is
+# green when the version is staged; an npm owner then approves it with 2FA on
+# npmjs.com (Staged Packages), and only then is it public. A prerelease version
+# (with a "-") gets the dist-tag next, X.Y.Z gets latest.
 on: workflow_dispatch
 
+permissions:
+  contents: read
+
 jobs:
-  package-publish:
+  build:
     runs-on: ubuntu-latest
     strategy:
       matrix:
         node-version: [18.x]
     steps:
-    - uses: actions/checkout@v4
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: actions/setup-node@v1
-      with:
-        node-version: ${{ matrix.node-version }}
-    - run: yarn
-    - run: yarn run lint
-    - run: yarn run type-check
-    - run: yarn run test
-    - run: yarn run build
-    - name: Publish
-      env:
-        YARN_NPM_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-      run: |
-        yarn npm publish --access public 
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - run: yarn
+      - run: yarn run lint
+      - run: yarn run type-check
+      - run: yarn run test
+      - run: yarn run build
+
+      - name: Check the versions and pack
+        shell: bash
+        env:
+          PACKAGE_DIRS: .
+          REF: ${{ github.ref_name }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          out="$RUNNER_TEMP/npm-tarballs"
+          mkdir "$out"
+          rows=
+          for dir in $PACKAGE_DIRS; do
+            name=$(jq -r .name "$dir/package.json")
+            version=$(jq -r .version "$dir/package.json")
+
+            # "time" lists every version npm ever had, unpublished ones too.
+            curl -fsSL --retry 3 "https://registry.npmjs.org/${name/\//%2f}" -o "$RUNNER_TEMP/packument.json"
+            known=$(jq -r --arg v "$version" '.time | has($v)' "$RUNNER_TEMP/packument.json")
+            if [ "$known" != false ]; then
+              echo "::error::npm already has $name@$version. Bump version in $dir/package.json."
+              exit 1
+            fi
+
+            case "$version" in
+              *-*) dist_tag=next ;;
+              *) dist_tag=latest ;;
+            esac
+
+            # yarn pack, as yarn npm publish did before.
+            tarball=$(echo "${name#@}" | tr / -)-$version.tgz
+            (cd "$dir" && yarn pack --out "$out/$tarball")
+            shasum=$(sha1sum "$out/$tarball" | cut -d ' ' -f 1)
+            echo "$tarball $dist_tag" >> "$out/dist-tags.txt"
+            rows="$rows| \`$name\` | \`$version\` | \`$dist_tag\` | \`$shasum\` |"$'\n'
+          done
+
+          {
+            echo "### Packages to stage"
+            echo ""
+            echo "Ref \`$REF\`, commit \`$COMMIT\`."
+            echo ""
+            echo "| Package | Version | Dist-tag | Shasum |"
+            echo "| --- | --- | --- | --- |"
+            printf '%s' "$rows"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the tarballs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+          if-no-files-found: error
+
+  # The same in every repository that stages with this workflow.
+  stage:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+    steps:
+      # Node 24.21.0 ships npm 11.19.0, which has npm stage and Trusted
+      # Publishing. No registry-url: setup-node would add an npm token placeholder.
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.21.0
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: npm-tarballs
+          path: ${{ runner.temp }}/npm-tarballs
+
+      # A folder or a publishConfig with more than access and registry stops
+      # the job. When npm refuses one tarball, the others are still staged.
+      # Without --tag, npm refuses latest for a version lower than the highest
+      # stable one. --loglevel verbose shows why npm refused the sign-in;
+      # without it a missing or expired npm rule looks like "not logged in".
+      - name: Stage
+        shell: bash
+        working-directory: ${{ runner.temp }}/npm-tarballs
+        env:
+          # Reads the tarball exactly as npm does. npm takes settings such as a
+          # proxy or a tag from publishConfig, so only these two are accepted.
+          CHECK: |
+            const { dirname, join } = require("node:path");
+            const pacote = require(join(dirname(process.execPath), "../lib/node_modules/npm/node_modules/pacote"));
+            pacote.manifest(process.argv[1], { fullMetadata: true, fullReadJson: true }).then(({ publishConfig = {} }) => {
+              process.exit(Object.keys(publishConfig).every((key) => ["access", "registry"].includes(key)) ? 0 : 1);
+            });
+        run: |
+          npm --version
+          failed=
+          while read -r tarball dist_tag <&3; do
+            if [ ! -f "./$tarball" ] || ! node -e "$CHECK" "./$tarball"; then
+              echo "::error::$tarball is not a plain tarball, or its publishConfig sets more than access and registry."
+              exit 1
+            fi
+            if [ "$dist_tag" = next ]; then
+              set -- --tag next
+            else
+              set --
+            fi
+            if npm stage publish "./$tarball" --access public --registry https://registry.npmjs.org/ --ignore-scripts --loglevel verbose "$@"; then
+              echo "Staged \`$tarball\` with dist-tag \`$dist_tag\`." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "Could not stage \`$tarball\`; see the log. If an earlier attempt of this run staged it, nothing is missing." >> "$GITHUB_STEP_SUMMARY"
+              failed=1
+            fi
+          done 3< dist-tags.txt
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$failed" ]; then
+            exit 1
+          fi
+          echo "An npm owner now approves each version on npmjs.com (Staged Packages)." >> "$GITHUB_STEP_SUMMARY"
